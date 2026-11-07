@@ -60,6 +60,13 @@ var (
 	DevboxStatusRemoved = []byte("removed")
 )
 
+// RemovedDevboxContent describes devbox content that is no longer attached to
+// a snapshot and can be cleaned up after its LVM volume is removed.
+type RemovedDevboxContent struct {
+	ContentID string
+	LVName    string
+}
+
 // parentKey returns a composite key of the parent and child identifiers. The
 // parts of the key are separated by a zero byte.
 func parentKey(parent, child uint64) []byte {
@@ -390,6 +397,7 @@ func CommitActive(ctx context.Context, key, name string, usage snapshots.Usage, 
 		if si.Kind != snapshots.KindActive {
 			return fmt.Errorf("snapshot %q is not active: %w", key, errdefs.ErrFailedPrecondition)
 		}
+		contentID := sbkt.Get(DevboxKeyContentID)
 		si.Kind = snapshots.KindCommitted
 		si.Created = time.Now().UTC()
 		si.Updated = si.Created
@@ -402,6 +410,30 @@ func CommitActive(ctx context.Context, key, name string, usage snapshots.Usage, 
 		}
 		if err := putUsage(dbkt, usage); err != nil {
 			return err
+		}
+		if len(contentID) > 0 {
+			if err := dbkt.Put(DevboxKeyContentID, contentID); err != nil {
+				return fmt.Errorf("failed to copy content ID to committed snapshot %s: %w", name, err)
+			}
+			tx, ok := ctx.Value(transactionKey{}).(*bolt.Tx)
+			if !ok || tx == nil {
+				return ErrNoTransaction
+			}
+			version := tx.Bucket(bucketKeyStorageVersion)
+			if version == nil {
+				return fmt.Errorf("bucket does not exist: %w", errdefs.ErrNotFound)
+			}
+			root := version.Bucket(DevboxStoragePathBucket)
+			if root != nil {
+				if contentBkt := root.Bucket(contentID); contentBkt != nil {
+					snapshotKey := contentBkt.Get(DevboxKeySnapshotKey)
+					if len(snapshotKey) == 0 || string(snapshotKey) == key {
+						if err := contentBkt.Put(DevboxKeySnapshotKey, []byte(name)); err != nil {
+							return fmt.Errorf("failed to update devbox snapshot key for content %s: %w", contentID, err)
+						}
+					}
+				}
+			}
 		}
 		if err := bkt.DeleteBucket([]byte(key)); err != nil {
 			return fmt.Errorf("failed to delete active snapshot %q: %w", key, err)
@@ -716,11 +748,11 @@ func GetSnapshotDevboxInfo(ctx context.Context, key string) (string, string, err
 		}
 		contentID = string(contentIDByte)
 
-		pathByte := sbkt.Get(DevboxKeyPath)
-		if pathByte == nil {
+		cbkt := dbkt.Bucket([]byte(contentID))
+		if cbkt == nil {
 			return nil
 		}
-		path = string(pathByte)
+		path = string(cbkt.Get(DevboxKeyPath))
 
 		return nil
 	})
@@ -731,33 +763,42 @@ func GetSnapshotDevboxInfo(ctx context.Context, key string) (string, string, err
 	return contentID, path, nil
 }
 
-func GetDevboxLvName(ctx context.Context, contentKey, key string) (string, error) {
-	var (
-		lvName string
-	)
+// GetDevboxLvName returns the LV name for a content ID. If snapshotKey is
+// provided, it is used as a fallback lookup path.
+func GetDevboxLvName(ctx context.Context, contentKey, snapshotKey string) (string, error) {
+	var lvName string
 
 	if contentKey == "" {
 		return "", fmt.Errorf("content key cannot be empty")
 	}
 
 	err := withDevboxBucket(ctx, func(ctx context.Context, bkt *bolt.Bucket, dbkt *bolt.Bucket) error {
-		if dbkt == nil {
-			return fmt.Errorf("devbox contentID bucket does not exist: %w", errdefs.ErrNotFound)
+		if dbkt != nil {
+			if sdbkt := dbkt.Bucket([]byte(contentKey)); sdbkt != nil {
+				lvName = string(sdbkt.Get(DevboxKeyLvName))
+				if lvName != "" {
+					return nil
+				}
+			}
 		}
-		sdbkt := dbkt.Bucket([]byte(contentKey))
-		if sdbkt == nil {
+
+		if snapshotKey == "" {
 			return errdefs.ErrNotFound
 		}
-
-		if snapshotKey := sdbkt.Get(DevboxKeySnapshotKey); snapshotKey != nil && string(snapshotKey) != key {
-			return fmt.Errorf("snapshot key for content key %s is already set to %s", contentKey, string(snapshotKey))
+		sbkt := bkt.Bucket([]byte(snapshotKey))
+		if sbkt == nil {
+			return fmt.Errorf("snapshot %q does not exist: %w", snapshotKey, errdefs.ErrNotFound)
 		}
-
-		lvNameByte := sdbkt.Get(DevboxKeyLvName)
-		// if len(lvName) == 0 {  // no need for this check, as snapshotter will recreate the LVM if lvName is empty
-		// 	return fmt.Errorf("LVM name for content key %s not found: %w", contentKey, errdefs.ErrNotFound)
-		// }
-		lvName = string(lvNameByte)
+		contentID := sbkt.Get(DevboxKeyContentID)
+		if len(contentID) == 0 || dbkt == nil {
+			return errdefs.ErrNotFound
+		}
+		if sdbkt := dbkt.Bucket(contentID); sdbkt != nil {
+			lvName = string(sdbkt.Get(DevboxKeyLvName))
+		}
+		if lvName == "" {
+			return errdefs.ErrNotFound
+		}
 		return nil
 	})
 	if err != nil {
@@ -767,8 +808,8 @@ func GetDevboxLvName(ctx context.Context, contentKey, key string) (string, error
 	return lvName, nil
 }
 
-func SetDevboxContent(ctx context.Context, key, contentID, lvName, path string) error {
-	if contentID == "" || lvName == "" || path == "" {
+func SetDevboxContent(ctx context.Context, key, contentID, lvName, mountPath string) error {
+	if contentID == "" || lvName == "" || mountPath == "" {
 		return fmt.Errorf("content key and lv name cannot be empty")
 	}
 
@@ -780,15 +821,15 @@ func SetDevboxContent(ctx context.Context, key, contentID, lvName, path string) 
 		if err := sbkt.Put(DevboxKeyContentID, []byte(contentID)); err != nil {
 			return fmt.Errorf("failed to set content ID for key %s: %w", key, err)
 		}
-		if err := sbkt.Put([]byte(DevboxKeyPath), []byte(path)); err != nil {
-			return fmt.Errorf("failed to set devbox path for content key %s: %w", contentID, err)
-		}
 		if dbkt == nil {
 			return fmt.Errorf("devbox devbox path bucket does not exist: %w", errdefs.ErrNotFound)
 		}
 		sdbkt, err := dbkt.CreateBucketIfNotExists([]byte(contentID))
 		if err != nil {
 			return fmt.Errorf("failed to create bucket for content key %s: %w", contentID, err)
+		}
+		if err := sdbkt.Put(DevboxKeyPath, []byte(mountPath)); err != nil {
+			return fmt.Errorf("failed to set devbox path for content key %s: %w", contentID, err)
 		}
 		if err := sdbkt.Put([]byte(DevboxKeyLvName), []byte(lvName)); err != nil {
 			return fmt.Errorf("failed to set lvname for content key %s: %w", contentID, err)
@@ -820,37 +861,56 @@ func SetDevboxContentStatusRemoved(ctx context.Context, contentID string) error 
 	})
 }
 
+// SetUnmountedWithKey clears the snapshot association for a devbox content and
+// returns the recorded mount path. It is idempotent and also repairs a dangling
+// association whose snapshot record has already been removed.
 func SetUnmountedWithKey(ctx context.Context, key string) (string, error) {
-	var (
-		mountPath string
-	)
+	var mountPath string
 	err := withDevboxBucket(ctx, func(ctx context.Context, bkt *bolt.Bucket, dbkt *bolt.Bucket) error {
-		if bkt == nil {
-			return fmt.Errorf("devbox storage path bucket does not exist: %w", errdefs.ErrNotFound)
+		if dbkt == nil {
+			return nil
 		}
-		sbkt := bkt.Bucket([]byte(key))
-		if sbkt == nil {
-			return fmt.Errorf("devbox storage path bucket for key %s does not exist: %w", key, errdefs.ErrNotFound)
+
+		// Fast path: the snapshot still exists, so use it to locate the content.
+		if sbkt := bkt.Bucket([]byte(key)); sbkt != nil {
+			contentID := sbkt.Get(DevboxKeyContentID)
+			if len(contentID) > 0 {
+				if cbkt := dbkt.Bucket(contentID); cbkt != nil {
+					snapshotKey := cbkt.Get(DevboxKeySnapshotKey)
+					if len(snapshotKey) > 0 && string(snapshotKey) == key {
+						mountPath = string(cbkt.Get(DevboxKeyPath))
+						if mountPath == "" {
+							mountPath = string(sbkt.Get(DevboxKeyPath))
+						}
+						if err := cbkt.Delete(DevboxKeySnapshotKey); err != nil {
+							return fmt.Errorf("failed to delete snapshot key for content ID %s: %w", string(contentID), err)
+						}
+					}
+					return nil
+				}
+			}
 		}
-		mountPath = string(sbkt.Get(DevboxKeyPath))
-		if mountPath == "" {
-			return fmt.Errorf("mount path for key %s is empty: %w", key, errdefs.ErrNotFound)
-		}
-		contentID := sbkt.Get(DevboxKeyContentID)
-		if len(contentID) == 0 {
-			return fmt.Errorf("content ID for key %s is empty: %w", key, errdefs.ErrNotFound)
-		}
-		sdbkt := dbkt.Bucket([]byte(contentID))
-		if sdbkt == nil {
-			return fmt.Errorf("devbox storage path bucket for content ID %s does not exist: %w", string(contentID), errdefs.ErrNotFound)
-		}
-		if snapshotKey := sdbkt.Get(DevboxKeySnapshotKey); snapshotKey != nil {
-			if err := sdbkt.Delete(DevboxKeySnapshotKey); err != nil {
+
+		// Slow path: the snapshot metadata is gone but the content record may
+		// still point at this key. Find it by scanning the content associations.
+		return dbkt.ForEach(func(contentID, value []byte) error {
+			if value != nil {
+				return nil
+			}
+			cbkt := dbkt.Bucket(contentID)
+			if cbkt == nil {
+				return nil
+			}
+			snapshotKey := cbkt.Get(DevboxKeySnapshotKey)
+			if len(snapshotKey) == 0 || string(snapshotKey) != key {
+				return nil
+			}
+			mountPath = string(cbkt.Get(DevboxKeyPath))
+			if err := cbkt.Delete(DevboxKeySnapshotKey); err != nil {
 				return fmt.Errorf("failed to delete snapshot key for content ID %s: %w", string(contentID), err)
 			}
 			return nil
-		}
-		return fmt.Errorf("snapshot key for content ID %s is not set, cannot set status to unmounted: %w", string(contentID), errdefs.ErrNotFound)
+		})
 	})
 	if err != nil {
 		return "", err
@@ -869,41 +929,37 @@ func RemoveDevbox(ctx context.Context, Key string) (string, error) {
 	}
 
 	err := withDevboxBucket(ctx, func(ctx context.Context, bkt *bolt.Bucket, dbkt *bolt.Bucket) error {
-		if bkt == nil {
-			return fmt.Errorf("devbox storage path bucket does not exist: %w", errdefs.ErrNotFound)
-		}
 		sbkt := bkt.Bucket([]byte(Key))
 		if sbkt == nil {
 			log.G(ctx).WithField("key", Key).Warnf("[REMOVE-DEVBOX-TRACE] devbox snapshot bucket for key %s does not exist", Key)
 			return errdefs.ErrNotFound
 		}
 		contentID := sbkt.Get(DevboxKeyContentID)
-		mountPath = string(sbkt.Get(DevboxKeyPath))
+		if len(contentID) == 0 {
+			return nil
+		}
+		sdbkt := dbkt.Bucket(contentID)
+		if sdbkt == nil {
+			return nil
+		}
+		snapshotKey := sdbkt.Get(DevboxKeySnapshotKey)
+		if len(snapshotKey) > 0 && string(snapshotKey) == Key {
+			mountPath = string(sdbkt.Get(DevboxKeyPath))
+			if mountPath == "" {
+				mountPath = string(sbkt.Get(DevboxKeyPath))
+			}
+		}
 
 		log.G(ctx).WithFields(log.Fields{
 			"key":             Key,
 			"contentID":       string(contentID),
+			"snapshotKey":     string(snapshotKey),
 			"mountPath":       mountPath,
 			"mountPath_empty": mountPath == "",
 		}).Warnf("[REMOVE-DEVBOX-TRACE] Retrieved fields from snapshot bucket")
-		if len(contentID) == 0 {
-			// fmt.Printf("content ID for key %s is empty, continuing with snapshotter removal\n", Key)
-			return nil // if contentID is nil, continue with the snapshotter removal
-		}
-		sdbkt := dbkt.Bucket([]byte(contentID))
-		if sdbkt == nil {
-			// return fmt.Errorf("devbox storage path bucket for content ID %s does not exist: %w", string(contentID), errdefs.ErrNotFound)
-			return nil
-		}
-		if status := sdbkt.Get(DevboxKeyStatus); status != nil {
-			if string(status) == string(DevboxStatusRemoved) {
-				// remove the bucket if it is already marked as removed
-				dbkt.DeleteBucket([]byte(contentID))
-			} else {
-				snapshotKey := sdbkt.Get(DevboxKeySnapshotKey)
-				if string(snapshotKey) == Key {
-					sdbkt.Delete(DevboxKeySnapshotKey)
-				}
+		if len(snapshotKey) > 0 && string(snapshotKey) == Key {
+			if err := sdbkt.Delete(DevboxKeySnapshotKey); err != nil {
+				return fmt.Errorf("failed to clear devbox snapshot key for content %s: %w", string(contentID), err)
 			}
 		}
 		return nil
@@ -914,29 +970,79 @@ func RemoveDevbox(ctx context.Context, Key string) (string, error) {
 	return mountPath, nil
 }
 
-// IDMap returns all the IDs mapped to their key
-func GetDevboxLvNames(ctx context.Context) (map[string]string, error) {
-	m := map[string]string{}
+// GetRemovedDevboxContents returns removed devbox contents that are no longer
+// attached to any snapshot and are ready for LV cleanup.
+func GetRemovedDevboxContents(ctx context.Context) ([]RemovedDevboxContent, error) {
+	var contents []RemovedDevboxContent
 	if err := withDevboxBucket(ctx, func(ctx context.Context, _ *bolt.Bucket, dbkt *bolt.Bucket) error {
-		return dbkt.ForEachBucket(func(k []byte) error {
-			// skip non buckets
-			v := dbkt.Bucket(k)
-			if v == nil {
+		if dbkt == nil {
+			return nil
+		}
+		return dbkt.ForEach(func(k, v []byte) error {
+			if v != nil {
 				return nil
 			}
-			lvName := v.Get(DevboxKeyLvName)
-			path := v.Get(DevboxKeyPath)
-			if len(lvName) > 0 {
-				m[string(lvName)] = string(path)
+			cbkt := dbkt.Bucket(k)
+			if cbkt == nil {
+				return nil
+			}
+			if status := cbkt.Get(DevboxKeyStatus); string(status) != string(DevboxStatusRemoved) {
+				return nil
+			}
+			if snapshotKey := cbkt.Get(DevboxKeySnapshotKey); len(snapshotKey) > 0 {
+				return nil
+			}
+			lvName := string(cbkt.Get(DevboxKeyLvName))
+			if lvName == "" {
+				return nil
+			}
+			contents = append(contents, RemovedDevboxContent{ContentID: string(k), LVName: lvName})
+			return nil
+		})
+	}); err != nil {
+		return nil, err
+	}
+	return contents, nil
+}
+
+// GetDevboxLvNames returns all devbox LV names keyed by LV name.
+func GetDevboxLvNames(ctx context.Context) (map[string]struct{}, error) {
+	names := map[string]struct{}{}
+	if err := withDevboxBucket(ctx, func(ctx context.Context, _ *bolt.Bucket, dbkt *bolt.Bucket) error {
+		if dbkt == nil {
+			return nil
+		}
+		return dbkt.ForEach(func(k, v []byte) error {
+			if v != nil {
+				return nil
+			}
+			cbkt := dbkt.Bucket(k)
+			if cbkt == nil {
+				return nil
+			}
+			if lvName := cbkt.Get(DevboxKeyLvName); len(lvName) > 0 {
+				names[string(lvName)] = struct{}{}
 			}
 			return nil
 		})
 	}); err != nil {
 		return nil, err
 	}
-	// fmt.Printf("devbox lv names: %v\n", m)
+	return names, nil
+}
 
-	return m, nil
+// DeleteDevboxContent removes the metadata for a devbox content after its LVM
+// volume has been cleaned up.
+func DeleteDevboxContent(ctx context.Context, contentID string) error {
+	return withDevboxBucket(ctx, func(ctx context.Context, _ *bolt.Bucket, dbkt *bolt.Bucket) error {
+		if dbkt == nil {
+			return errdefs.ErrNotFound
+		}
+		if cbkt := dbkt.Bucket([]byte(contentID)); cbkt == nil {
+			return nil
+		}
+		return dbkt.DeleteBucket([]byte(contentID))
+	})
 }
 
 func GetParentID(ctx context.Context, key string) (string, error) {
