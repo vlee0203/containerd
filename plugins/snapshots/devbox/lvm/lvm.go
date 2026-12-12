@@ -303,7 +303,13 @@ func ListLVMLogicalVolumeByVG(ctx context.Context, vgName, thinPoolName string) 
 			if thinPoolName != "" && lv.PoolName != thinPoolName && lv.Name != thinPoolName {
 				continue
 			}
-			deviceName, err := getLvDeviceName(lv.Path)
+			devicePath := lv.Path
+			if devicePath == "" {
+				// Thin pool LVs may not expose /dev/<vg>/<lv>; use the
+				// device-mapper path instead.
+				devicePath = lv.DMPath
+			}
+			deviceName, err := getLvDeviceName(devicePath)
 			if err != nil {
 				klog.Warningf("failed to get device name for LV %s, skipping: %v", lv.Name, err)
 				continue
