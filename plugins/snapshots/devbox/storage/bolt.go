@@ -665,17 +665,32 @@ func withBucket(ctx context.Context, fn func(context.Context, *bolt.Bucket, *bol
 		return ErrNoTransaction
 	}
 
-	version, err := tx.CreateBucketIfNotExists(bucketKeyStorageVersion)
-	if err != nil {
-		return err
-	}
-	bkt, err := version.CreateBucketIfNotExists(bucketKeySnapshot)
-	if err != nil {
-		return err
-	}
-	pbkt, err := version.CreateBucketIfNotExists(bucketKeyParents)
-	if err != nil {
-		return err
+	var (
+		version *bolt.Bucket
+		bkt     *bolt.Bucket
+		pbkt    *bolt.Bucket
+		err     error
+	)
+	if tx.Writable() {
+		if version, err = tx.CreateBucketIfNotExists(bucketKeyStorageVersion); err != nil {
+			return err
+		}
+		if bkt, err = version.CreateBucketIfNotExists(bucketKeySnapshot); err != nil {
+			return err
+		}
+		if pbkt, err = version.CreateBucketIfNotExists(bucketKeyParents); err != nil {
+			return err
+		}
+	} else {
+		version = tx.Bucket(bucketKeyStorageVersion)
+		if version == nil {
+			return errdefs.ErrNotFound
+		}
+		bkt = version.Bucket(bucketKeySnapshot)
+		pbkt = version.Bucket(bucketKeyParents)
+		if bkt == nil || pbkt == nil {
+			return errdefs.ErrNotFound
+		}
 	}
 	return fn(ctx, bkt, pbkt)
 }

@@ -1,0 +1,55 @@
+name: devbox-static
+
+on:
+  push:
+    branches:
+      - fix/devbox-readonly-tx
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: static-containerd-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build static containerd
+        run: |
+          make STATIC=1 \
+            VERSION=v2.2.3+labring.1-fix1 \
+            REVISION=${GITHUB_SHA::12} \
+            GOOS=linux GOARCH=${{ matrix.arch }} \
+            bin/containerd
+          file bin/containerd
+          if ldd bin/containerd 2>&1 | grep -q 'not a dynamic executable'; then
+            echo "static binary confirmed"
+          else
+            ldd bin/containerd || true
+            echo "bin/containerd is not static" >&2
+            exit 1
+          fi
+      - name: Package
+        run: |
+          mkdir -p out
+          cp bin/containerd "out/containerd-linux-${{ matrix.arch }}"
+          sha256sum "out/containerd-linux-${{ matrix.arch }}" \
+            > "out/containerd-linux-${{ matrix.arch }}.sha256"
+          cat "out/containerd-linux-${{ matrix.arch }}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: containerd-devbox-fix-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
