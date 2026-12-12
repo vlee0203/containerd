@@ -393,14 +393,19 @@ func (o *Snapshotter) Remove(ctx context.Context, key string) (err error) {
 	}()
 
 	return o.ms.WithTransaction(ctx, true, func(ctx context.Context) error {
-		mountPath, err := storage.RemoveDevbox(ctx, key)
+		// Keep the contentID -> LV association when the pod goes away.
+		// Pausing a devbox deletes its pod but must retain the content LV so
+		// that the next start reuses it. Stop/shutdown cleanup explicitly
+		// marks the content removed through removeContentIDKey, after which
+		// GC destroys the LV.
+		_, mountPath, err := storage.GetSnapshotDevboxInfo(ctx, key)
 		log.G(ctx).WithFields(logrus.Fields{
 			"key":       key,
 			"mountPath": mountPath,
 			"error":     err,
-		}).Warnf("[DEVBOX-REMOVE-TRACE] RemoveDevbox returned")
+		}).Warnf("[DEVBOX-REMOVE-TRACE] GetSnapshotDevboxInfo returned")
 		if err != nil && err != errdefs.ErrNotFound {
-			return fmt.Errorf("failed to remove devbox content for snapshot %s: %w", key, err)
+			return fmt.Errorf("failed to get devbox content for snapshot %s: %w", key, err)
 		}
 		if mountPath != "" {
 			log.G(ctx).WithFields(logrus.Fields{
