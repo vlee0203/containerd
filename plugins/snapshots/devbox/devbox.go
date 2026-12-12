@@ -581,6 +581,19 @@ func (o *Snapshotter) getCleanupLvNames(ctx context.Context) ([]string, error) {
 	return cleanup, nil
 }
 
+func (o *Snapshotter) lvExists(ctx context.Context, lvName string) (bool, error) {
+	lvs, err := lvm.ListLVMLogicalVolumeByVG(ctx, o.lvmVgName, "")
+	if err != nil {
+		return false, err
+	}
+	for _, lv := range lvs {
+		if lv.Name == lvName {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (o *Snapshotter) resizeLVMVolume(ctx context.Context, lvName, useLimit string) error {
 	capacity, err := parseUseLimit(useLimit)
 	if err != nil {
@@ -792,6 +805,23 @@ func (o *Snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
 		if idOk && limitOk {
 			var notExistErr error
 			lvName, notExistErr = storage.GetDevboxLvName(ctx, contentID, "")
+			if notExistErr == nil && lvName != "" {
+				exists, checkErr := o.lvExists(ctx, lvName)
+				if checkErr != nil {
+					return fmt.Errorf("failed to check LVM logical volume %s: %w", lvName, checkErr)
+				}
+				if !exists {
+					log.G(ctx).WithFields(logrus.Fields{
+						"contentID": contentID,
+						"lvName":    lvName,
+					}).Warn("stale devbox content mapping; recreating LV")
+					if rmErr := storage.RemoveDevboxContent(ctx, contentID); rmErr != nil {
+						return fmt.Errorf("failed to remove stale devbox content %s: %w", contentID, rmErr)
+					}
+					lvName = ""
+					notExistErr = errdefs.ErrNotFound
+				}
+			}
 			if notExistErr == nil && lvName != "" {
 				var isMounted bool
 				if isMounted, err = isMountPoint(npath); err != nil {

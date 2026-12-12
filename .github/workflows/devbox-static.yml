@@ -29,7 +29,7 @@ jobs:
       - name: Build static containerd
         run: |
           make STATIC=1 \
-            VERSION=v2.2.3+labring.1-fix5 \
+            VERSION=v2.2.3+labring.1-fix6 \
             REVISION=${GITHUB_SHA::12} \
             GOOS=linux GOARCH=${{ matrix.arch }} \
             bin/containerd

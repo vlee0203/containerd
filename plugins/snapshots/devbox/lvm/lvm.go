@@ -197,6 +197,16 @@ func ResizeLVMVolume(ctx context.Context, vol *apis.LVMVolume, resizeFS bool) er
 	targetSize := vol.Spec.Capacity + "b"
 	lvPath := filepath.Join(DevPath, vol.Spec.VolGroup, vol.Name)
 
+	if targetBytes, parseErr := strconv.ParseInt(vol.Spec.Capacity, 10, 64); parseErr == nil {
+		if lvs, listErr := ListLVMLogicalVolumeByVG(ctx, vol.Spec.VolGroup, ""); listErr == nil {
+			for _, lv := range lvs {
+				if lv.Name == vol.Name && lv.Size >= targetBytes {
+					return nil
+				}
+			}
+		}
+	}
+
 	args := []string{"-L", targetSize}
 	if resizeFS {
 		args = append(args, "-r")

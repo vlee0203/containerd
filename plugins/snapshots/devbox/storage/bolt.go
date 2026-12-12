@@ -546,6 +546,20 @@ func RemoveDevbox(ctx context.Context, key string) (string, error) {
 	return mountPath, nil
 }
 
+// RemoveDevboxContent deletes the content record for a content ID.
+func RemoveDevboxContent(ctx context.Context, contentID string) error {
+	if contentID == "" {
+		return nil
+	}
+	return withBucket(ctx, func(ctx context.Context, bkt, pbkt *bolt.Bucket) error {
+		root := pbkt.Bucket(DevboxStoragePathBucket)
+		if root == nil || root.Bucket([]byte(contentID)) == nil {
+			return nil
+		}
+		return root.DeleteBucket([]byte(contentID))
+	})
+}
+
 // GetDevboxLvName returns the LV name for a content ID. If snapshotKey is
 // provided, it is used as a fallback lookup path.
 func GetDevboxLvName(ctx context.Context, contentID, snapshotKey string) (string, error) {
