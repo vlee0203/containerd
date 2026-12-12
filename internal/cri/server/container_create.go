@@ -57,11 +57,32 @@ func init() {
 		"github.com/containerd/cri/pkg/store/container", "Metadata")
 }
 
+const (
+	devboxContentIDAnnotation    = "devbox.sealos.io/content-id"
+	devboxStorageLimitAnnotation = "devbox.sealos.io/storage-limit"
+	devboxInitAnnotation         = "devbox.sealos.io/init"
+
+	devboxSnapshotContentIDLabel    = "containerd.io/snapshot/devbox-content-id"
+	devboxSnapshotStorageLimitLabel = "containerd.io/snapshot/devbox-storage-limit"
+	devboxSnapshotInitLabel         = "containerd.io/snapshot/devbox-init"
+)
+
 func devboxSnapshotterOpts(config *runtime.PodSandboxConfig) (snapshots.Opt, error) {
 	labels := make(map[string]string)
 	if config != nil {
 		for k, v := range config.Annotations {
 			labels[k] = v
+			if v == "" {
+				continue
+			}
+			switch k {
+			case devboxContentIDAnnotation:
+				labels[devboxSnapshotContentIDLabel] = v
+			case devboxStorageLimitAnnotation:
+				labels[devboxSnapshotStorageLimitLabel] = v
+			case devboxInitAnnotation:
+				labels[devboxSnapshotInitLabel] = v
+			}
 		}
 	}
 	return snapshots.WithLabels(labels), nil
