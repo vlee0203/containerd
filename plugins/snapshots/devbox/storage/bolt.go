@@ -57,8 +57,9 @@ var (
 	DevboxKeyStatus         = []byte("status")
 	DevboxKeySnapshotKey    = []byte("snapshot_key")
 
-	DevboxStatusActive  = []byte("active")
-	DevboxStatusRemoved = []byte("removed")
+	DevboxStatusActive    = []byte("active")
+	DevboxStatusUnmounted = []byte("unmounted")
+	DevboxStatusRemoved   = []byte("removed")
 )
 
 // parentKey returns a composite key of the parent and child identifiers. The
@@ -650,7 +651,9 @@ func SetUnmountedWithKey(ctx context.Context, key string) (string, error) {
 			return errdefs.ErrNotFound
 		}
 		mountPath = string(cbkt.Get(DevboxKeyPath))
-		return cbkt.Put(DevboxKeyStatus, DevboxStatusRemoved)
+		// Unmounting a container (pause/stop) must not make the content
+		// eligible for GC. Only an explicit cleanup may mark it removed.
+		return cbkt.Put(DevboxKeyStatus, DevboxStatusUnmounted)
 	})
 	if err != nil {
 		return "", err
