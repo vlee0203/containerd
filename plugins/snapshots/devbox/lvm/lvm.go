@@ -138,33 +138,34 @@ func NewExecError(output []byte, err error) error {
 }
 
 // buildLVMCreateArgs returns lvcreate arguments for the volume.
-func buildLVMCreateArgs(ctx context.Context, vol *apis.LVMVolume) []string {
+func buildLVMCreateArgs(_ context.Context, vol *apis.LVMVolume) []string {
 	var args []string
 
 	volume := vol.Name
 	size := vol.Spec.Capacity + "b"
 	pool := vol.Spec.ThinProvision
 
-	if len(vol.Spec.Capacity) != 0 {
-		if strings.TrimSpace(vol.Spec.ThinProvision) == "" {
+	if strings.TrimSpace(pool) == "" {
+		if len(vol.Spec.Capacity) != 0 {
 			args = append(args, "-L", size)
-		} else if !lvThinExists(ctx, vol.Spec.VolGroup, pool) {
-			args = append(args, "-L", getThinPoolSize(ctx, vol.Spec.VolGroup, vol.Spec.Capacity))
 		}
+		return append(args, "-n", volume, vol.Spec.VolGroup)
 	}
 
-	if strings.TrimSpace(vol.Spec.ThinProvision) != "" {
-		args = append(args, "-T", vol.Spec.VolGroup+"/"+pool, "-V", size)
-	}
-
-	args = append(args, "-n", volume)
-	args = append(args, vol.Spec.VolGroup)
-
-	return args
+	// The thin pool is a node prerequisite and must already exist. -T
+	// already names the volume group, so it must not be repeated as a
+	// positional argument.
+	return append(args, "-T", vol.Spec.VolGroup+"/"+pool, "-V", size, "-n", volume)
 }
 
 // CreateVolume creates an LVM volume.
 func CreateVolume(ctx context.Context, vol *apis.LVMVolume) error {
+	if strings.TrimSpace(vol.Spec.ThinProvision) != "" &&
+		!lvThinExists(ctx, vol.Spec.VolGroup, vol.Spec.ThinProvision) {
+		return fmt.Errorf(
+			"thin pool %s/%s does not exist; create it before starting devbox",
+			vol.Spec.VolGroup, vol.Spec.ThinProvision)
+	}
 	args := buildLVMCreateArgs(ctx, vol)
 	klog.Infof("creating lvm volume %q with args %v", vol.Name, args)
 

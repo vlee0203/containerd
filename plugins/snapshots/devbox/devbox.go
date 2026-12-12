@@ -565,6 +565,11 @@ func (o *Snapshotter) getCleanupLvNames(ctx context.Context) ([]string, error) {
 
 	cleanup := []string{}
 	for _, d := range lvs {
+		// Never let GC remove the configured thin pool, even though its
+		// name shares the devbox prefix. Only orphan content LVs may go.
+		if d.Name == o.ThinPoolName || d.SegType == lvm.LVThinPool {
+			continue
+		}
 		if _, ok := nameMap[d.Name]; ok {
 			continue
 		}
