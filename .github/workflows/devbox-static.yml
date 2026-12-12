@@ -26,6 +26,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Test devbox storage state machine
+        if: matrix.arch == 'amd64'
+        run: go test ./plugins/snapshots/devbox/storage/ -count=1
       - name: Build static containerd
         run: |
           make STATIC=1 \
